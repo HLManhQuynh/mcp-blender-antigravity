@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Tests & caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Blender temporary / backup files
+*.blend1
+*.blend2
+*.blend@
+
+# Rendered / temp outputs
+tmp/
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+ROADMAP.md
