@@ -21,54 +21,67 @@ Blender Main Thread (bpy API — an toàn, không crash UI)
 ## 2. Cấu Trúc Thư Mục
 
 ```text
-d:\Tool\MCP-Blender-Antigravity\
-├── ROADMAP.md                          # Lộ trình & tiến độ dự án
-├── README.md                           # Tài liệu hướng dẫn sử dụng (file này)
+mcp-blender-antigravity/
+├── README.md                           # Tài liệu hướng dẫn sử dụng
 ├── pyproject.toml                      # Khai báo package & dependencies
-├── addon\
+├── addon/
 │   └── blender_mcp_addon.py            # Add-on cài vào Blender (Socket Server + N-Panel UI)
-├── src\
-│   └── blender_mcp\
+├── src/
+│   └── blender_mcp/
 │       ├── __init__.py
 │       ├── protocol.py                 # Giao thức TCP JSON có length-prefix
 │       ├── client.py                   # TCP Client có auto-reconnect & xử lý lỗi
 │       └── server.py                   # MCP Server (19 tools + 1 resource)
-├── scripts\
-│   └── install_addon.ps1               # Script cài/cập nhật nhanh add-on vào Blender
-└── tests\
+├── scripts/
+│   └── install_addon.ps1               # Script cài/cập nhật nhanh add-on vào Blender (Windows)
+└── tests/
     ├── test_protocol.py                # Unit test giao thức & client (pytest)
-    └── test_blender_addon_headless.py  # Integration test chạy trực tiếp trên Blender 5.3.0
+    └── test_blender_addon_headless.py  # Integration test chạy trực tiếp trên Blender (headless)
 ```
 
 ---
 
 ## 3. Hướng Dẫn Cài Đặt
 
-### Bước 1: Môi trường Python (đã cài sẵn trong `.venv`)
+**Yêu cầu:**
+- Python >= 3.11
+- Blender 4.x hoặc 5.x (đã kiểm thử trên Blender 5.3.0)
 
-Nếu cần cài lại từ đầu trên máy khác (yêu cầu Python >= 3.11):
+### Bước 1: Clone repo & cài môi trường Python
+
+```bash
+git clone https://github.com/HLManhQuynh/mcp-blender-antigravity.git
+cd mcp-blender-antigravity
+```
+
+**Trên Windows (PowerShell):**
 
 ```powershell
-cd d:\Tool\MCP-Blender-Antigravity
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
+**Trên macOS / Linux:**
+
+```bash
+python3 -m venv .venv
+./.venv/bin/python -m pip install -e ".[dev]"
+```
+
 ### Bước 2: Cài đặt Add-on vào Blender
 
-**Cách 1 (Khuyên dùng — 1 lệnh PowerShell):**
+**Cách 1 — Cài nhanh trên Windows (1 lệnh PowerShell):**
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install_addon.ps1 -BlenderVersion 5.3
 ```
 
-Script sẽ tự động copy `addon\blender_mcp_addon.py` vào:
-`%APPDATA%\Blender Foundation\Blender\5.3\scripts\addons\blender_mcp_addon.py`
+*(Thay `5.3` bằng phiên bản Blender bạn đang dùng; nếu không tìm thấy, script sẽ tự động chọn phiên bản mới nhất có trong `%APPDATA%\Blender Foundation\Blender\`.)*
 
-**Cách 2 (Cài thủ công trong Blender):**
+**Cách 2 — Cài thủ công trong Blender (Windows / macOS / Linux):**
 1. Mở Blender → **Edit → Preferences → Add-ons**.
 2. Nhấn nút mũi tên góc trên bên phải → **Install from Disk...**.
-3. Chọn file `d:\Tool\MCP-Blender-Antigravity\addon\blender_mcp_addon.py`.
+3. Chọn file `<path-to-repo>/addon/blender_mcp_addon.py`.
 
 **Kích hoạt Add-on:**
 1. Trong **Preferences → Add-ons**, tìm `Antigravity Blender MCP`.
@@ -76,13 +89,39 @@ Script sẽ tự động copy `addon\blender_mcp_addon.py` vào:
 
 ### Bước 3: Cấu hình MCP trong Antigravity
 
-File cấu hình toàn cục nằm tại `C:\Users\<TenUser>\.gemini\config\mcp_config.json` (đã được tự động cấu hình sẵn):
+Mở file cấu hình MCP toàn cục của Antigravity:
+- **Windows:** `C:\Users\<TenUser>\.gemini\config\mcp_config.json`
+- **macOS / Linux:** `~/.gemini/config/mcp_config.json`
+
+Thêm mục `blender-mcp` (thay `<path-to-repo>` bằng đường dẫn tuyệt đối tới thư mục repo bạn vừa clone):
+
+**Ví dụ trên Windows:**
 
 ```json
 {
   "mcpServers": {
     "blender-mcp": {
-      "command": "d:\\Tool\\MCP-Blender-Antigravity\\.venv\\Scripts\\python.exe",
+      "command": "C:\\path\\to\\mcp-blender-antigravity\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "blender_mcp.server"
+      ],
+      "env": {
+        "BLENDER_HOST": "127.0.0.1",
+        "BLENDER_PORT": "9876"
+      }
+    }
+  }
+}
+```
+
+**Ví dụ trên macOS / Linux:**
+
+```json
+{
+  "mcpServers": {
+    "blender-mcp": {
+      "command": "/path/to/mcp-blender-antigravity/.venv/bin/python",
       "args": [
         "-m",
         "blender_mcp.server"
@@ -185,9 +224,9 @@ Có thể chỉnh trong mục `env` của `mcp_config.json`:
 .\.venv\Scripts\python.exe -m pytest -v tests\test_protocol.py
 ```
 
-### Integration Test trực tiếp trên Blender 5.3.0 (Headless)
+### Integration Test trực tiếp trên Blender (Headless)
 ```powershell
-& "D:\Blender\blender.exe" --background --python tests\test_blender_addon_headless.py
+& "<path-to-blender>\blender.exe" --background --python tests\test_blender_addon_headless.py
 ```
 
 ---

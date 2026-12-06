@@ -1,7 +1,7 @@
 """Headless integration test executed inside Blender 5.3.0.
 
 Run with:
-    D:\\Blender\\blender.exe --background --python tests\\test_blender_addon_headless.py
+    blender --background --python tests/test_blender_addon_headless.py
 """
 
 from __future__ import annotations
