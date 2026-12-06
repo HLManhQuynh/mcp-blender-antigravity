@@ -29,7 +29,10 @@ def main() -> None:
 
     scene = addon.handle_get_scene_info({})
     assert "objects" in scene
-    print("[PASS] get_scene_info: objects =", scene["object_count"])
+    assert "stats" in scene
+    assert "total_vertices" in scene["stats"]
+    assert "orphan_data_blocks" in scene["stats"]
+    print("[PASS] get_scene_info: objects =", scene["object_count"], "stats =", scene["stats"])
 
     # 3. Create, inspect, modify, duplicate, parent
     cube = addon.handle_create_primitive(
@@ -105,20 +108,32 @@ def main() -> None:
     assert code_res["result"]["count"] >= 2
     print("[PASS] execute_blender_code")
 
-    # 7. Export & Import GLB
+    # 7. Export (Draco compressed) & Import GLB + Compressed .blend Save
     with tempfile.TemporaryDirectory() as tmpdir:
         glb_path = os.path.join(tmpdir, "test_box.glb")
-        addon.handle_export_model({"filepath": glb_path, "object_names": ["TestBox"]})
-        assert os.path.exists(glb_path) and os.path.getsize(glb_path) > 0
+        exp = addon.handle_export_model(
+            {"filepath": glb_path, "object_names": ["TestBox"], "compress": True}
+        )
+        assert os.path.exists(glb_path) and exp["size_bytes"] > 0
 
         imp = addon.handle_import_model({"filepath": glb_path})
         assert len(imp["imported_objects"]) >= 1
-    print("[PASS] export_model + import_model (.glb)")
 
-    # 8. Delete object
-    deleted = addon.handle_delete_object({"names": ["TestBox", "TestBoxCopy"]})
+        blend_path = os.path.join(tmpdir, "test_saved.blend")
+        saved = addon.handle_save_blend({"filepath": blend_path, "compress": True})
+        assert os.path.exists(blend_path) and saved["compressed"] is True and saved["size_bytes"] > 0
+    print("[PASS] export_model (compressed .glb) + import_model + save_blend (compressed)")
+
+    # 8. Delete object with cleanup_data + purge_orphans
+    deleted = addon.handle_delete_object(
+        {"names": ["TestBox", "TestBoxCopy"], "cleanup_data": True}
+    )
     assert "TestBox" in deleted["deleted"] and "TestBoxCopy" in deleted["deleted"]
-    print("[PASS] delete_object")
+    assert deleted["cleaned_data_blocks"] >= 1
+
+    purged = addon.handle_purge_orphans({})
+    assert "purged_count" in purged and "orphans_after" in purged
+    print("[PASS] delete_object (cleanup_data) + purge_orphans")
 
     addon.unregister()
     print("ALL BLENDER 5.3 HEADLESS TESTS PASSED!")

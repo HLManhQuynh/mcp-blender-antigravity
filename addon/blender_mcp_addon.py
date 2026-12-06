@@ -166,6 +166,39 @@ def _point_object_at(obj: bpy.types.Object, target: list[float]) -> None:
         obj.rotation_euler = rot_quat.to_euler()
 
 
+def _count_orphans() -> dict[str, int]:
+    collections = {
+        "meshes": bpy.data.meshes,
+        "materials": bpy.data.materials,
+        "particles": bpy.data.particles,
+        "curves": bpy.data.curves,
+        "metaballs": bpy.data.metaballs,
+        "images": bpy.data.images,
+        "lights": bpy.data.lights,
+        "cameras": bpy.data.cameras,
+    }
+    counts = {k: sum(1 for item in col if item.users == 0) for k, col in collections.items()}
+    counts["total"] = sum(counts.values())
+    return counts
+
+
+def _remove_data_block_if_unused(data_block: Any) -> bool:
+    """Safely remove a single object's own data-block ONLY if nothing else uses it."""
+    if data_block is None or getattr(data_block, "users", 1) != 0:
+        return False
+    for attr in ("meshes", "curves", "lights", "cameras", "metaballs", "lattices", "armatures"):
+        collection = getattr(bpy.data, attr, None)
+        if collection is None:
+            continue
+        try:
+            if data_block.name in collection and collection[data_block.name] == data_block:
+                collection.remove(data_block)
+                return True
+        except Exception:
+            continue
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Command Handlers (always executed on Blender's Main Thread)
 # ---------------------------------------------------------------------------
@@ -199,8 +232,25 @@ def handle_get_scene_info(_params: dict[str, Any]) -> dict[str, Any]:
     materials = [m.name for m in bpy.data.materials]
     active_obj = bpy.context.view_layer.objects.active
 
+    total_vertices = 0
+    total_polygons = 0
+    total_hair_strands = 0
+    for obj in scene.objects:
+        if obj.type == "MESH" and obj.data:
+            total_vertices += len(obj.data.vertices)
+            total_polygons += len(obj.data.polygons)
+        for psys in getattr(obj, "particle_systems", ()):
+            ps = psys.settings
+            if getattr(ps, "type", None) == "HAIR":
+                children = max(1, int(getattr(ps, "rendered_child_count", 0) or 0))
+                total_hair_strands += int(ps.count) * children
+
+    orphans = _count_orphans()
+
     return {
         "scene_name": scene.name,
+        "filepath": bpy.data.filepath,
+        "is_saved": bpy.data.is_saved,
         "blender_version": ".".join(str(v) for v in bpy.app.version),
         "render_engine": scene.render.engine,
         "resolution": [scene.render.resolution_x, scene.render.resolution_y],
@@ -211,6 +261,12 @@ def handle_get_scene_info(_params: dict[str, Any]) -> dict[str, Any]:
         "collections": collections,
         "materials": materials,
         "object_count": len(objects),
+        "stats": {
+            "total_vertices": total_vertices,
+            "total_polygons": total_polygons,
+            "total_hair_strands": total_hair_strands,
+            "orphan_data_blocks": orphans["total"],
+        },
         "objects": objects,
     }
 
@@ -379,19 +435,48 @@ def handle_delete_object(params: dict[str, Any]) -> dict[str, Any]:
     names = params.get("names")
     if names is None:
         names = [params["name"]]
+    cleanup_data = bool(params.get("cleanup_data", True))
 
     deleted: list[str] = []
     missing: list[str] = []
+    cleaned_data_blocks = 0
     for name in names:
         obj = bpy.data.objects.get(name)
         if obj is None:
             missing.append(name)
         else:
+            obj_data = obj.data
             bpy.data.objects.remove(obj, do_unlink=True)
             deleted.append(name)
+            if cleanup_data and _remove_data_block_if_unused(obj_data):
+                cleaned_data_blocks += 1
 
     _safe_undo_push("MCP Delete Object")
-    return {"deleted": deleted, "missing": missing}
+    return {
+        "deleted": deleted,
+        "missing": missing,
+        "cleaned_data_blocks": cleaned_data_blocks,
+    }
+
+
+def handle_purge_orphans(_params: dict[str, Any]) -> dict[str, Any]:
+    before = _count_orphans()
+    removed = 0
+    if hasattr(bpy.data, "orphans_purge"):
+        try:
+            removed = int(
+                bpy.data.orphans_purge(
+                    do_local_ids=True, do_linked_ids=True, do_recursive=True
+                )
+            )
+        except TypeError:
+            removed = int(bpy.data.orphans_purge())
+    after = _count_orphans()
+    return {
+        "purged_count": removed,
+        "orphans_before": before,
+        "orphans_after": after,
+    }
 
 
 def handle_duplicate_object(params: dict[str, Any]) -> dict[str, Any]:
@@ -702,55 +787,96 @@ def handle_get_viewport_screenshot(params: dict[str, Any]) -> dict[str, Any]:
 
 def handle_render_scene(params: dict[str, Any]) -> dict[str, Any]:
     scene = bpy.context.scene
-    output_path = params.get("output_path")
-    if not output_path:
-        output_path = os.path.join(tempfile.gettempdir(), "blender_mcp_render.png")
-    output_path = os.path.abspath(output_path)
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    ephemeral = bool(params.get("ephemeral", False))
+    image_format = str(params.get("image_format", "JPEG" if ephemeral else "PNG")).upper()
+    if image_format not in ("PNG", "JPEG"):
+        raise ValueError("image_format must be 'PNG' or 'JPEG'.")
+    ext = ".jpg" if image_format == "JPEG" else ".png"
+    mime_type = "image/jpeg" if image_format == "JPEG" else "image/png"
 
-    engine = params.get("engine")
-    if engine:
-        eng_upper = str(engine).upper()
-        if eng_upper in ("EEVEE", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
-            scene.render.engine = _resolve_eevee_engine()
-        elif eng_upper == "CYCLES":
-            scene.render.engine = "CYCLES"
-        else:
-            scene.render.engine = eng_upper
+    user_output_path = params.get("output_path")
+    created_temp_file = False
+    if ephemeral and not user_output_path:
+        tmp_fd, output_path = tempfile.mkstemp(prefix="blender_mcp_render_", suffix=ext)
+        os.close(tmp_fd)
+        created_temp_file = True
+    elif user_output_path:
+        output_path = os.path.abspath(str(user_output_path))
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    else:
+        output_path = os.path.abspath(
+            os.path.join(tempfile.gettempdir(), f"blender_mcp_render{ext}")
+        )
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-    if params.get("resolution_x"):
-        scene.render.resolution_x = int(params["resolution_x"])
-    if params.get("resolution_y"):
-        scene.render.resolution_y = int(params["resolution_y"])
-    if params.get("samples"):
-        samples = int(params["samples"])
-        if scene.render.engine == "CYCLES":
-            scene.cycles.samples = samples
-        elif hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
-            scene.eevee.taa_render_samples = samples
-    if params.get("camera_name"):
-        cam = bpy.data.objects.get(params["camera_name"])
-        if cam is None or cam.type != "CAMERA":
-            raise ValueError(f"Camera '{params['camera_name']}' not found.")
-        scene.camera = cam
+    orig_filepath = scene.render.filepath
+    orig_format = scene.render.image_settings.file_format
+    orig_quality = getattr(scene.render.image_settings, "quality", 90)
+    orig_res_x = scene.render.resolution_x
+    orig_res_y = scene.render.resolution_y
 
-    if scene.camera is None:
-        raise RuntimeError("No active camera in scene. Create or set a camera first.")
+    try:
+        engine = params.get("engine")
+        if engine:
+            eng_upper = str(engine).upper()
+            if eng_upper in ("EEVEE", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
+                scene.render.engine = _resolve_eevee_engine()
+            elif eng_upper == "CYCLES":
+                scene.render.engine = "CYCLES"
+            else:
+                scene.render.engine = eng_upper
 
-    scene.render.filepath = output_path
-    scene.render.image_settings.file_format = "PNG"
-    bpy.ops.render.render(write_still=True)
+        if params.get("resolution_x"):
+            scene.render.resolution_x = int(params["resolution_x"])
+        if params.get("resolution_y"):
+            scene.render.resolution_y = int(params["resolution_y"])
+        if params.get("samples"):
+            samples = int(params["samples"])
+            if scene.render.engine == "CYCLES":
+                scene.cycles.samples = samples
+            elif hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
+                scene.eevee.taa_render_samples = samples
+        if params.get("camera_name"):
+            cam = bpy.data.objects.get(params["camera_name"])
+            if cam is None or cam.type != "CAMERA":
+                raise ValueError(f"Camera '{params['camera_name']}' not found.")
+            scene.camera = cam
 
-    result: dict[str, Any] = {
-        "output_path": output_path,
-        "engine": scene.render.engine,
-        "resolution": [scene.render.resolution_x, scene.render.resolution_y],
-    }
-    if params.get("return_base64", False) and os.path.exists(output_path):
-        with open(output_path, "rb") as f:
-            result["image_base64"] = base64.b64encode(f.read()).decode("ascii")
-            result["mime_type"] = "image/png"
-    return result
+        if scene.camera is None:
+            raise RuntimeError("No active camera in scene. Create or set a camera first.")
+
+        scene.render.filepath = output_path
+        scene.render.image_settings.file_format = image_format
+        if image_format == "JPEG" and hasattr(scene.render.image_settings, "quality"):
+            scene.render.image_settings.quality = int(params.get("quality", 85))
+
+        bpy.ops.render.render(write_still=True)
+
+        result: dict[str, Any] = {
+            "output_path": None if created_temp_file else output_path,
+            "ephemeral": created_temp_file,
+            "engine": scene.render.engine,
+            "format": image_format,
+            "resolution": [scene.render.resolution_x, scene.render.resolution_y],
+        }
+        if (params.get("return_base64", False) or created_temp_file) and os.path.exists(output_path):
+            with open(output_path, "rb") as f:
+                result["image_base64"] = base64.b64encode(f.read()).decode("ascii")
+                result["mime_type"] = mime_type
+        return result
+    finally:
+        scene.render.filepath = orig_filepath
+        scene.render.image_settings.file_format = orig_format
+        if hasattr(scene.render.image_settings, "quality"):
+            scene.render.image_settings.quality = orig_quality
+        if created_temp_file:
+            scene.render.resolution_x = orig_res_x
+            scene.render.resolution_y = orig_res_y
+            if os.path.exists(output_path):
+                try:
+                    os.remove(output_path)
+                except OSError:
+                    pass
 
 
 def handle_import_model(params: dict[str, Any]) -> dict[str, Any]:
@@ -783,6 +909,7 @@ def handle_export_model(params: dict[str, Any]) -> dict[str, Any]:
     os.makedirs(os.path.dirname(filepath), exist_ok=True)
     ext = os.path.splitext(filepath)[1].lower()
     selected_only = bool(params.get("selected_only", False))
+    compress = bool(params.get("compress", True))
 
     object_names = params.get("object_names")
     if object_names:
@@ -794,11 +921,25 @@ def handle_export_model(params: dict[str, Any]) -> dict[str, Any]:
             obj.select_set(True)
         selected_only = True
 
+    draco_used = False
     if ext in (".glb", ".gltf"):
         export_format = "GLB" if ext == ".glb" else "GLTF_SEPARATE"
-        bpy.ops.export_scene.gltf(
-            filepath=filepath, export_format=export_format, use_selection=selected_only
-        )
+        export_kwargs: dict[str, Any] = {
+            "filepath": filepath,
+            "export_format": export_format,
+            "use_selection": selected_only,
+        }
+        if compress:
+            try:
+                bpy.ops.export_scene.gltf(
+                    **export_kwargs,
+                    export_draco_mesh_compression_enable=True,
+                )
+                draco_used = True
+            except TypeError:
+                bpy.ops.export_scene.gltf(**export_kwargs)
+        else:
+            bpy.ops.export_scene.gltf(**export_kwargs)
     elif ext == ".fbx":
         bpy.ops.export_scene.fbx(filepath=filepath, use_selection=selected_only)
     elif ext == ".obj":
@@ -808,11 +949,45 @@ def handle_export_model(params: dict[str, Any]) -> dict[str, Any]:
     else:
         raise ValueError(f"Unsupported export format '{ext}'. Use .glb, .gltf, .fbx, .obj, or .stl.")
 
-    return {"filepath": filepath, "selected_only": selected_only}
+    size_bytes = os.path.getsize(filepath) if os.path.exists(filepath) else 0
+    return {
+        "filepath": filepath,
+        "selected_only": selected_only,
+        "draco_compressed": draco_used,
+        "size_bytes": size_bytes,
+    }
+
+
+def handle_save_blend(params: dict[str, Any]) -> dict[str, Any]:
+    filepath = params.get("filepath") or bpy.data.filepath
+    if not filepath:
+        raise ValueError("No filepath provided and the current Blender file has never been saved.")
+    filepath = os.path.abspath(str(filepath))
+    if not filepath.lower().endswith(".blend"):
+        filepath += ".blend"
+    os.makedirs(os.path.dirname(filepath), exist_ok=True)
+
+    compress = bool(params.get("compress", True))
+    purge_before_save = bool(params.get("purge_before_save", False))
+    purged = 0
+    if purge_before_save:
+        purged = handle_purge_orphans({})["purged_count"]
+
+    bpy.ops.wm.save_as_mainfile(filepath=filepath, compress=compress)
+    size_bytes = os.path.getsize(filepath) if os.path.exists(filepath) else 0
+    return {
+        "filepath": filepath,
+        "compressed": compress,
+        "purged_orphans": purged,
+        "size_bytes": size_bytes,
+    }
 
 
 def handle_execute_blender_code(params: dict[str, Any]) -> dict[str, Any]:
     code = str(params["code"])
+    push_undo = bool(params.get("push_undo", True))
+    auto_purge = bool(params.get("auto_purge", False))
+
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
     namespace: dict[str, Any] = {
@@ -827,7 +1002,12 @@ def handle_execute_blender_code(params: dict[str, Any]) -> dict[str, Any]:
     with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
         exec(compile(code, "<antigravity_mcp>", "exec"), namespace)
 
-    _safe_undo_push("MCP Execute Code")
+    purged = 0
+    if auto_purge:
+        purged = handle_purge_orphans({})["purged_count"]
+
+    if push_undo:
+        _safe_undo_push("MCP Execute Code")
 
     res_val = namespace.get("result")
     try:
@@ -840,6 +1020,7 @@ def handle_execute_blender_code(params: dict[str, Any]) -> dict[str, Any]:
         "stdout": stdout_buf.getvalue(),
         "stderr": stderr_buf.getvalue(),
         "result": res_val,
+        "purged_orphans": purged,
     }
 
 
@@ -850,6 +1031,7 @@ COMMAND_HANDLERS = {
     "create_primitive": handle_create_primitive,
     "modify_object": handle_modify_object,
     "delete_object": handle_delete_object,
+    "purge_orphans": handle_purge_orphans,
     "duplicate_object": handle_duplicate_object,
     "set_parent": handle_set_parent,
     "list_materials": handle_list_materials,
@@ -862,6 +1044,7 @@ COMMAND_HANDLERS = {
     "render_scene": handle_render_scene,
     "import_model": handle_import_model,
     "export_model": handle_export_model,
+    "save_blend": handle_save_blend,
     "execute_blender_code": handle_execute_blender_code,
 }
 

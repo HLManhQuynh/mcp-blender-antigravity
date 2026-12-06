@@ -14,9 +14,12 @@ mcp = MCPServer(
     "blender-mcp",
     instructions=(
         "Control a live Blender instance over local TCP socket. "
-        "Use get_scene_info and get_viewport_screenshot to inspect the current scene "
-        "before and after making changes. For complex procedural geometry, modifiers, "
-        "or animation, use execute_blender_code."
+        "Use get_scene_info and get_viewport_screenshot (or render_preview) to inspect the scene "
+        "without leaving temporary images on disk. For complex procedural geometry, modifiers, "
+        "or animation, use execute_blender_code. "
+        "Memory & disk hygiene: prefer linked=True on duplicate_object for repeated assets, "
+        "keep viewport hair strand counts modest (e.g. <= 30,000 viewport strands), "
+        "use purge_orphans after heavy rebuilds, and keep compress=True on save_blend/export_model."
     ),
 )
 
@@ -146,15 +149,36 @@ def modify_object(
 
 
 @mcp.tool()
-def delete_object(name: str | None = None, names: list[str] | None = None) -> str:
-    """Delete one object (`name`) or multiple objects (`names`) from the Blender scene."""
+def delete_object(
+    name: str | None = None,
+    names: list[str] | None = None,
+    cleanup_data: bool = True,
+) -> str:
+    """Delete one object (`name`) or multiple objects (`names`) from the Blender scene.
+
+    Args:
+        name: Single object name to delete.
+        names: List of object names to delete.
+        cleanup_data: When True (default), also removes the deleted object's own data-block
+            (mesh/curve/light/camera) if no other object uses it, preventing memory leaks.
+    """
     if names is not None:
-        params: dict[str, Any] = {"names": names}
+        params: dict[str, Any] = {"names": names, "cleanup_data": cleanup_data}
     elif name is not None:
-        params = {"name": name}
+        params = {"name": name, "cleanup_data": cleanup_data}
     else:
         raise ValueError("Provide either 'name' or 'names'.")
     return _format_json(_client.send_command("delete_object", params))
+
+
+@mcp.tool()
+def purge_orphans() -> str:
+    """Purge unused orphan data-blocks (meshes, materials, particles, curves) from Blender's memory.
+
+    Does NOT delete any files on disk and does NOT remove data-blocks still used by objects
+    or marked with Fake User.
+    """
+    return _format_json(_client.send_command("purge_orphans"))
 
 
 @mcp.tool()
@@ -342,6 +366,37 @@ def setup_light(
 
 
 @mcp.tool()
+def render_preview(
+    engine: str = "EEVEE",
+    resolution_x: int = 800,
+    resolution_y: int = 600,
+    samples: int = 16,
+    camera_name: str | None = None,
+    image_format: str = "JPEG",
+) -> Image:
+    """Render an ephemeral preview of the active Blender scene and return it directly as an Image.
+
+    The temporary render file is deleted immediately after reading, leaving zero files on disk.
+    Prefer this over render_scene when visually inspecting work in progress.
+    """
+    params: dict[str, Any] = {
+        "ephemeral": True,
+        "return_base64": True,
+        "engine": engine,
+        "resolution_x": resolution_x,
+        "resolution_y": resolution_y,
+        "samples": samples,
+        "image_format": image_format,
+    }
+    if camera_name is not None:
+        params["camera_name"] = camera_name
+    res = _client.send_command("render_scene", params)
+    img_bytes = base64.b64decode(res["image_base64"])
+    fmt = "jpeg" if str(res.get("format", image_format)).upper() == "JPEG" else "png"
+    return Image(data=img_bytes, format=fmt)
+
+
+@mcp.tool()
 def render_scene(
     output_path: str | None = None,
     engine: str | None = None,
@@ -349,18 +404,20 @@ def render_scene(
     resolution_y: int | None = None,
     samples: int | None = None,
     camera_name: str | None = None,
+    image_format: str = "PNG",
 ) -> str:
-    """Render the active Blender scene to a PNG file.
+    """Render the active Blender scene to an image file on disk.
 
     Args:
-        output_path: Destination PNG file path. Defaults to system temp folder.
+        output_path: Destination image file path. Defaults to system temp folder.
         engine: 'EEVEE' or 'CYCLES'.
         resolution_x: Image width in pixels.
         resolution_y: Image height in pixels.
         samples: Render sample count.
         camera_name: Optional camera name to render from.
+        image_format: 'PNG' (default) or 'JPEG'.
     """
-    params: dict[str, Any] = {}
+    params: dict[str, Any] = {"image_format": image_format}
     for key, val in (
         ("output_path", output_path),
         ("engine", engine),
@@ -375,7 +432,7 @@ def render_scene(
 
 
 # ---------------------------------------------------------------------------
-# Import / Export Tools
+# Import / Export & Save Tools
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
@@ -389,12 +446,46 @@ def export_model(
     filepath: str,
     selected_only: bool = False,
     object_names: list[str] | None = None,
+    compress: bool = True,
 ) -> str:
-    """Export the scene or specified `object_names` to .glb, .gltf, .fbx, .obj, or .stl."""
-    params: dict[str, Any] = {"filepath": filepath, "selected_only": selected_only}
+    """Export the scene or specified `object_names` to .glb, .gltf, .fbx, .obj, or .stl.
+
+    Args:
+        filepath: Destination model path.
+        selected_only: Export only currently selected objects.
+        object_names: Optional list of object names to select and export.
+        compress: When True (default), enables Draco mesh compression for .glb/.gltf exports.
+    """
+    params: dict[str, Any] = {
+        "filepath": filepath,
+        "selected_only": selected_only,
+        "compress": compress,
+    }
     if object_names is not None:
         params["object_names"] = object_names
     return _format_json(_client.send_command("export_model", params))
+
+
+@mcp.tool()
+def save_blend(
+    filepath: str | None = None,
+    compress: bool = True,
+    purge_before_save: bool = False,
+) -> str:
+    """Save the current Blender project as a .blend file (compressed by default).
+
+    Args:
+        filepath: Destination .blend path. If omitted, saves to the current file's path.
+        compress: Enable Zstandard compression (default True, reduces .blend size by 60-80%).
+        purge_before_save: Optionally purge unused orphan data-blocks before saving (default False).
+    """
+    params: dict[str, Any] = {
+        "compress": compress,
+        "purge_before_save": purge_before_save,
+    }
+    if filepath is not None:
+        params["filepath"] = filepath
+    return _format_json(_client.send_command("save_blend", params))
 
 
 # ---------------------------------------------------------------------------
@@ -402,14 +493,29 @@ def export_model(
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
-def execute_blender_code(code: str) -> str:
+def execute_blender_code(
+    code: str,
+    push_undo: bool = True,
+    auto_purge: bool = False,
+) -> str:
     """Execute arbitrary Python code inside Blender's main thread.
 
     Pre-imported globals: `bpy`, `bmesh`, `math`, `Vector`, `Euler`.
     Assign to a variable named `result` to return structured data, and use
     `print(...)` to capture stdout output.
+
+    Args:
+        code: Python source code to execute inside Blender.
+        push_undo: Record an Undo step after execution (default True; set False for
+            intermediate/exploratory scripts to reduce RAM usage).
+        auto_purge: Purge orphan data-blocks after execution (default False).
     """
-    return _format_json(_client.send_command("execute_blender_code", {"code": code}))
+    return _format_json(
+        _client.send_command(
+            "execute_blender_code",
+            {"code": code, "push_undo": push_undo, "auto_purge": auto_purge},
+        )
+    )
 
 
 def main() -> None:
